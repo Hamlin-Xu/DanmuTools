@@ -19,6 +19,7 @@ import json
 import time
 import uuid
 import html
+from concurrent.futures import ThreadPoolExecutor
 import requests
 
 PLATFORM_LABELS = {
@@ -419,23 +420,35 @@ def search(keyword, platforms=None, on_error=None):
     :param platforms: 平台 key 列表，None 表示全部
     :param on_error:  可选回调 on_error(platform, exception)，用于上报单平台错误
 
-    结果按「与关键词的匹配度、是否已开播、是否已知集数、标题长度」排序，
+    多平台时并行查询（各平台互不依赖），按平台固定顺序合并结果并按
+    「与关键词的匹配度、是否已开播、是否已知集数、标题长度」排序，
     名称完全一致的排最前，预约中/未开播的剧集排最后。
     """
     keyword = (keyword or "").strip()
     if not keyword:
         return []
     keys = list(platforms) if platforms else list(SEARCHERS.keys())
+    tasks = [(key, SEARCHERS.get(key)) for key in keys if SEARCHERS.get(key)]
     results = []
-    for key in keys:
-        searcher = SEARCHERS.get(key)
-        if not searcher:
-            continue
+
+    if len(tasks) == 1:
+        key, searcher = tasks[0]
         try:
             results.extend(searcher(keyword))
         except Exception as e:  # 单平台失败不影响其它平台
             if on_error:
                 on_error(key, e)
+    elif tasks:
+        # 自动检测时四个平台一起查：用线程池把串行网络等待压缩成最慢的一个平台
+        with ThreadPoolExecutor(max_workers=min(4, len(tasks)),
+                                thread_name_prefix="danmu-search") as pool:
+            futures = [(key, pool.submit(searcher, keyword)) for key, searcher in tasks]
+            for key, future in futures:
+                try:
+                    results.extend(future.result())
+                except Exception as e:
+                    if on_error:
+                        on_error(key, e)
     return sort_results(results, keyword)
 
 

@@ -5,6 +5,8 @@ import base64
 import hashlib
 import random
 import string
+import queue
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import requests
 from time import mktime, strptime
 from .base import BaseFetcher
@@ -72,6 +74,9 @@ class YoukuFetcher(BaseFetcher):
     名称模式下来自 core/search.py 的搜索结果。
     """
     platform = "youku"
+    MINUTE_WORKERS = 4     # 并发拉取弹幕分钟的线程上限（同时控制对接口的压力）
+    MINUTE_BATCH = 12      # 每批提交的分钟数：保持并发饱满，同时缩小 token 失效时的重试范围
+    TOKEN_REFRESH_LIMIT = 2
 
     def __init__(self, url=None, full_series=False, keyword=None, entry=None,
                  episodes=None):
@@ -79,6 +84,9 @@ class YoukuFetcher(BaseFetcher):
                          entry=entry, episodes=episodes)
         self._session = None
         self._page_data_cache = None
+        self._youku_token = None
+        self._youku_token_expiry = 0.0
+        self._worker_sessions = []
 
     # ---- 基础工具 ----
     def _http(self):
@@ -89,6 +97,48 @@ class YoukuFetcher(BaseFetcher):
                               "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
             })
         return self._session
+
+    def _get_token(self, session, force=False):
+        """复用 _m_h5_tk token（按 cookie 过期时间刷新），失败时可强制刷新"""
+        now = time.time()
+        if not force and self._youku_token and now < self._youku_token_expiry:
+            return self._youku_token
+        if force:
+            session.cookies.clear()
+        token = get_youku_token(session)
+        expiry = now + 1800
+        tok_full = session.cookies.get_dict().get("_m_h5_tk", "")
+        suffix = tok_full.rsplit("_", 1)[-1] if "_" in tok_full else ""
+        if suffix.isdigit():
+            ts = int(suffix)
+            if ts > 10 ** 12:
+                ts /= 1000.0
+            if ts > now + 60:
+                expiry = ts - 60
+        self._youku_token = token
+        self._youku_token_expiry = expiry
+        return token
+
+    def _new_worker_session(self, base_session):
+        """建立独立 Session 并复制 cookie/headers；Session 不跨线程同时使用"""
+        worker = requests.Session()
+        worker.headers.update(base_session.headers)
+        worker.cookies.update(base_session.cookies)
+        return worker
+
+    def _worker_sessions_for(self, base_session, count):
+        """按需准备 worker Session（跨分集复用连接池），并同步当前主会话 cookie"""
+        while len(self._worker_sessions) < count:
+            self._worker_sessions.append(self._new_worker_session(base_session))
+        workers = self._worker_sessions[:count]
+        self._sync_worker_sessions(workers, base_session)
+        return workers
+
+    @staticmethod
+    def _sync_worker_sessions(workers, base_session):
+        for worker in workers:
+            worker.cookies.clear()
+            worker.cookies.update(base_session.cookies)
 
     def extract_video_id(self):
         if not getattr(self, "url", None):
@@ -294,8 +344,114 @@ class YoukuFetcher(BaseFetcher):
         return episodes
 
     # ---- 单集弹幕 ----
+    def _request_danmu_json(self, session, token, vid, guid, minute, app_key, salt):
+        """请求某一分钟的弹幕原始 JSON（jsonp 包裹时先剥离外层）"""
+        ctime = int(time.time() * 1000)
+        data_dict = {"ctime": ctime, "ctype": 10004, "cver": "v1.0", "guid": guid, "mat": minute,
+                     "mcount": 1, "pid": 0, "sver": "3.1.0", "type": 1, "vid": vid}
+        msg_base64 = base64.b64encode(json.dumps(data_dict, separators=(',', ':')).encode()).decode()
+        sign_msg = hashlib.md5((msg_base64 + salt).encode()).hexdigest()
+        post_data = {**data_dict, "msg": msg_base64, "sign": sign_msg}
+        post_data_json = json.dumps(post_data, separators=(',', ':'))
+        sign = self.get_sign(token, ctime, app_key, post_data_json)
+        params = {"jsv": "2.6.1", "appKey": app_key, "t": ctime, "sign": sign,
+                  "api": "mopen.youku.danmu.list", "v": "1.0", "type": "originaljson",
+                  "timeout": "20000", "dataType": "jsonp"}
+        headers = {"Content-Type": "application/x-www-form-urlencoded"}
+        try:
+            resp = session.post("https://acs.youku.com/h5/mopen.youku.danmu.list/1.0/",
+                                params=params, data={"data": post_data_json}, headers=headers,
+                                timeout=10)
+        except Exception as e:
+            raise RuntimeError(f"优酷弹幕请求失败: {e}")
+
+        text = resp.text
+        if not text.strip().startswith("{"):
+            m = re.match(r'^[^(]*\((.*)\)[^)]*$', text, re.S)
+            if m:
+                text = m.group(1)
+        try:
+            return json.loads(text)
+        except Exception as e:
+            raise RuntimeError(f"优酷弹幕解析错误: {e}")
+
+    @staticmethod
+    def _ret_text(resp_json):
+        ret = (resp_json or {}).get("ret")
+        return " ".join(str(x) for x in ret) if isinstance(ret, list) else str(ret or "")
+
+    def _parse_danmu_items(self, items):
+        """把接口返回的弹幕条目转成统一字段；纯函数，可在工作线程执行"""
+        parsed = []
+        for item in items:
+            props = {}
+            try:
+                p_str = item.get("propertis", "{}")
+                props = json.loads(p_str) if isinstance(p_str, str) else (p_str or {})
+                if not isinstance(props, dict):
+                    props = {}
+            except Exception:
+                props = {}
+            try:
+                val = props.get("pos", 1)
+                mode = int(val) if not isinstance(val, str) else int(val.strip('"').strip("'"))
+                mode = {3: 1, 4: 5}.get(mode, 4)
+            except Exception:
+                mode = 1
+            try:
+                val = props.get("size", 25)
+                font_size = int(val) if not isinstance(val, str) else int(val.strip('"').strip("'"))
+                font_size = {1: 25, 2: 30, 4: 36, 0: 20, 3: 18}.get(font_size, 25)
+            except Exception:
+                font_size = 25
+            ts = item.get("createtime", "")
+            timestamp = self.safe_timestamp(ts) if ts else int(time.time())
+            try:
+                val = props.get("color", 16777215)
+                color = int(val) if not isinstance(val, str) else int(val.strip('"').strip("'"))
+            except Exception:
+                color = 16777215
+            try:
+                playat = float(item.get("playat", 0))
+            except Exception:
+                playat = 0.0
+            content = str(item.get("content", "") or "")
+            parsed.append({"time_offset": playat, "mode": mode, "font_size": font_size,
+                           "color": color, "timestamp": timestamp, "content": content})
+        return parsed
+
+    def _fetch_minute(self, session, token, vid, guid, minute, app_key, salt):
+        """抓取并解析一分钟弹幕，返回 (items, token_error, ret_text)"""
+        resp_json = self._request_danmu_json(session, token, vid, guid, minute,
+                                             app_key, salt)
+        ret_text = self._ret_text(resp_json)
+        ret_upper = ret_text.upper()
+        if "TOKEN" in ret_upper or "ILLEGAL_ACCESS" in ret_upper:
+            # token 过期，或 token 与 cookie 会话不匹配；交给上层刷新后重试
+            return None, True, ret_text
+        if "FAIL" in ret_upper:
+            raise RuntimeError(f"优酷弹幕接口返回错误: {ret_text}")
+
+        result_str = ((resp_json or {}).get("data") or {}).get("result", "")
+        items = []
+        if result_str:
+            try:
+                items = json.loads(result_str).get("data", {}).get("result", [])
+            except Exception:
+                items = []
+        if not isinstance(items, list):
+            items = [items]
+        return self._parse_danmu_items(items), False, ret_text
+
     def _fetch_episode(self, ep):
-        """下载单集弹幕（ep 需含 vid，可选 duration 秒）"""
+        """下载单集弹幕（ep 需含 vid，可选 duration 秒）
+
+        按分钟分段，默认最多 4 路并发。每个 worker 持有独立 Session，cookie
+        从主会话复制、由队列保证同一 Session 不会被多个线程同时使用；连接池
+        跨分钟与跨分集复用。结果按分钟号写回并在最后顺序合并，与逐分钟串行
+        拉取内容/顺序一致。token 失效时等当前批次结束后刷新并优先重试失败
+        分钟；停止时取消未开始任务，保留已拿到的分钟数据。
+        """
         vid = ep.get("vid")
         if not vid:
             raise ValueError("无法提取优酷视频ID")
@@ -313,95 +469,111 @@ class YoukuFetcher(BaseFetcher):
         duration_minutes = max(1, int(duration // 60) + 1)
 
         session = self._http()
-        token = get_youku_token(session)
+        token = self._get_token(session)
         guid = self.gen_guid()
-        danmu = []
 
-        for minute in range(duration_minutes):
-            if self.check_stop():
-                break
-            ctime = int(time.time() * 1000)
-            data_dict = {"ctime": ctime, "ctype": 10004, "cver": "v1.0", "guid": guid, "mat": minute,
-                         "mcount": 1, "pid": 0, "sver": "3.1.0", "type": 1, "vid": vid}
-            msg_base64 = base64.b64encode(json.dumps(data_dict, separators=(',', ':')).encode()).decode()
-            sign_msg = hashlib.md5((msg_base64 + salt).encode()).hexdigest()
-            post_data = {**data_dict, "msg": msg_base64, "sign": sign_msg}
-            post_data_json = json.dumps(post_data, separators=(',', ':'))
-            sign = self.get_sign(token, ctime, app_key, post_data_json)
-            params = {"jsv": "2.6.1", "appKey": app_key, "t": ctime, "sign": sign,
-                      "api": "mopen.youku.danmu.list", "v": "1.0", "type": "originaljson",
-                      "timeout": "20000", "dataType": "jsonp"}
-            headers = {"Content-Type": "application/x-www-form-urlencoded"}
-            try:
-                resp = session.post("https://acs.youku.com/h5/mopen.youku.danmu.list/1.0/",
-                                    params=params, data={"data": post_data_json}, headers=headers,
-                                    timeout=10)
-            except Exception as e:
-                raise RuntimeError(f"优酷弹幕请求失败: {e}")
-
-            text = resp.text
-            if not text.strip().startswith("{"):
-                m = re.match(r'^[^(]*\((.*)\)[^)]*$', text, re.S)
-                if m:
-                    text = m.group(1)
-            try:
-                resp_json = json.loads(text)
-            except Exception as e:
-                raise RuntimeError(f"优酷弹幕解析错误: {e}")
-
-            result_str = (resp_json.get("data") or {}).get("result", "")
-            items = []
-            if result_str:
-                try:
-                    items = json.loads(result_str).get("data", {}).get("result", [])
-                except Exception:
-                    items = []
-            if not isinstance(items, list):
-                items = [items]
-
-            for item in items:
-                props = {}
-                try:
-                    p_str = item.get("propertis", "{}")
-                    props = json.loads(p_str) if isinstance(p_str, str) else (p_str or {})
-                    if not isinstance(props, dict):
-                        props = {}
-                except Exception:
-                    props = {}
-                try:
-                    val = props.get("pos", 1)
-                    mode = int(val) if not isinstance(val, str) else int(val.strip('"').strip("'"))
-                    mode = {3: 1, 4: 5}.get(mode, 4)
-                except Exception:
-                    mode = 1
-                try:
-                    val = props.get("size", 25)
-                    font_size = int(val) if not isinstance(val, str) else int(val.strip('"').strip("'"))
-                    font_size = {1: 25, 2: 30, 4: 36, 0: 20, 3: 18}.get(font_size, 25)
-                except Exception:
-                    font_size = 25
-                ts = item.get("createtime", "")
-                timestamp = self.safe_timestamp(ts) if ts else int(time.time())
-                try:
-                    val = props.get("color", 16777215)
-                    color = int(val) if not isinstance(val, str) else int(val.strip('"').strip("'"))
-                except Exception:
-                    color = 16777215
-                try:
-                    playat = float(item.get("playat", 0))
-                except Exception:
-                    playat = 0.0
-                content = str(item.get("content", "") or "")
-                danmu.append({"time_offset": playat, "mode": mode, "font_size": font_size,
-                              "color": color, "timestamp": timestamp, "content": content})
-
+        def emit_progress(done):
             if not self.full_series:
                 try:
-                    self.progress.emit(int((minute + 1) / duration_minutes * 100))
+                    self.progress.emit(min(100, int(done / duration_minutes * 100)))
                 except Exception:
                     pass
-            time.sleep(0.05)
 
+        workers_n = max(1, min(self.MINUTE_WORKERS, duration_minutes))
+        if workers_n == 1:
+            # 只有一分钟（或显式关闭并发）时顺序请求即可，不创建线程池
+            danmu = []
+            for minute in range(duration_minutes):
+                if self.check_stop():
+                    break
+                token_error = False
+                items = []
+                ret_text = ""
+                for attempt in range(2):
+                    items, token_error, ret_text = self._fetch_minute(
+                        session, token, vid, guid, minute, app_key, salt)
+                    if not token_error:
+                        break
+                    if attempt == 0:
+                        token = self._get_token(session, force=True)
+                if token_error:
+                    raise RuntimeError(f"优酷弹幕接口返回错误: {ret_text}")
+                if items:
+                    danmu.extend(items)
+                emit_progress(minute + 1)
+            return danmu
+
+        worker_sessions = self._worker_sessions_for(session, workers_n)
+        session_pool = queue.Queue()
+        for worker in worker_sessions:
+            session_pool.put(worker)
+
+        def fetch_task(minute, current_token):
+            worker = session_pool.get()
+            try:
+                return minute, self._fetch_minute(
+                    worker, current_token, vid, guid, minute, app_key, salt)
+            finally:
+                session_pool.put(worker)
+
+        results_by_minute = [None] * duration_minutes
+        pending = list(range(duration_minutes))
+        completed = 0
+        refreshes = 0
+        last_token_ret = ""
+        futures = []
+        executor = ThreadPoolExecutor(max_workers=workers_n,
+                                      thread_name_prefix="youku-danmu")
+        try:
+            while pending and not self.check_stop():
+                batch_limit = self.MINUTE_BATCH or workers_n * 3
+                batch = pending[:min(len(pending), batch_limit)]
+                pending = pending[len(batch):]
+                futures = [executor.submit(fetch_task, minute, token) for minute in batch]
+                token_errors = []
+                hard_error = None
+                for future in as_completed(futures):
+                    if self.check_stop():
+                        for future_item in futures:
+                            future_item.cancel()
+                        break
+                    try:
+                        minute, (items, is_token_error, ret_text) = future.result()
+                    except Exception as exc:
+                        hard_error = hard_error or exc
+                        for future_item in futures:
+                            future_item.cancel()
+                        continue
+                    if is_token_error:
+                        token_errors.append(minute)
+                        last_token_ret = ret_text
+                        continue
+                    results_by_minute[minute] = items
+                    completed += 1
+                    emit_progress(completed)
+
+                if self.check_stop():
+                    break
+                if hard_error is not None:
+                    raise hard_error
+                if token_errors:
+                    if refreshes >= self.TOKEN_REFRESH_LIMIT:
+                        raise RuntimeError(f"优酷弹幕接口返回错误: {last_token_ret}")
+                    refreshes += 1
+                    token = self._get_token(session, force=True)
+                    self._sync_worker_sessions(worker_sessions, session)
+                    # 失效的分钟优先重试，尚未提交的分钟排在其后
+                    pending = sorted(token_errors) + pending
+        finally:
+            for future_item in futures:
+                future_item.cancel()
+            executor.shutdown(wait=True, cancel_futures=True)
+
+        danmu = []
+        for minute in range(duration_minutes):
+            chunk = results_by_minute[minute]
+            if chunk:
+                danmu.extend(chunk)
         return danmu
 
     def _run_single(self):

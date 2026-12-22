@@ -4,6 +4,8 @@ import math
 import zlib
 import html
 import hashlib
+import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import requests
 import xmltodict
 from .base import BaseFetcher
@@ -27,6 +29,7 @@ class IqiyiFetcher(BaseFetcher):
     SELECTOR_URL = "https://mesh.if.iqiyi.com/tvg/v2/selector"
     SECRET_KEY = "howcuteitis"
     GOOGLEBOT_UA = "Googlebot/2.1 (+http://www.google.com/bot.html)"
+    PART_WORKERS = 4  # 弹幕按 300 秒分段，最多并发拉取 4 段
 
     def __init__(self, url=None, full_series=False, keyword=None, entry=None,
                  episodes=None):
@@ -34,6 +37,15 @@ class IqiyiFetcher(BaseFetcher):
                          entry=entry, episodes=episodes)
         self._tvid_cache = None
         self._series_name_cache = None
+        self._http_local = threading.local()
+
+    def _http(self):
+        """每个线程独立 Session，复用连接并避免跨线程共享请求状态"""
+        session = getattr(self._http_local, "session", None)
+        if session is None:
+            session = requests.Session()
+            self._http_local.session = session
+        return session
 
     # ---- 链接解析 ----
     def _vid_from_url(self):
@@ -49,7 +61,7 @@ class IqiyiFetcher(BaseFetcher):
         if not self.url:
             return ""
         try:
-            resp = requests.get(self.url, timeout=15, headers={
+            resp = self._http().get(self.url, timeout=15, headers={
                 "User-Agent": self.GOOGLEBOT_UA,
                 "Referer": "https://www.iqiyi.com/",
             })
@@ -102,7 +114,7 @@ class IqiyiFetcher(BaseFetcher):
             "scale": "100",
         }
         url = f"{self.SELECTOR_URL}?{self._sign_params(params)}"
-        resp = requests.get(url, timeout=20, headers={
+        resp = self._http().get(url, timeout=20, headers={
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                           "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
             "Referer": "https://www.iqiyi.com/",
@@ -234,7 +246,7 @@ class IqiyiFetcher(BaseFetcher):
         url = f"https://pcw-api.iqiyi.com/video/video/baseinfo/{tvid}?t={int(time.time())}"
         headers = {"User-Agent": "Mozilla/5.0"}
         try:
-            resp = requests.get(url, headers=headers, timeout=8)
+            resp = self._http().get(url, headers=headers, timeout=8)
             resp.raise_for_status()
             data = resp.json()
             duration = int(data.get("data", {}).get("durationSec", 0))
@@ -252,7 +264,7 @@ class IqiyiFetcher(BaseFetcher):
             xx = tvid[-4:-2]
             yy = tvid[-2:]
             url = f"https://cmts.iqiyi.com/bullet/{xx}/{yy}/{tvid}_300_{part}.z"
-            resp = requests.get(url, timeout=8)
+            resp = self._http().get(url, timeout=8)
             if resp.status_code != 200 or not resp.content:
                 return []
             try:
@@ -345,7 +357,11 @@ class IqiyiFetcher(BaseFetcher):
         return {"title": self.keyword or "弹幕"}
 
     def _fetch_episode(self, ep):
-        """下载单集弹幕（ep 需含 tvid，可选 duration 秒）"""
+        """下载单集弹幕（ep 需含 tvid，可选 duration 秒）
+
+        按 300 秒分段；多段时最多 4 段并发（停止会取消排队任务），
+        完成后按时间排序，保证结果顺序稳定。
+        """
         tvid = ep.get("tvid")
         if not tvid:
             raise ValueError("无法获取 tvid")
@@ -355,23 +371,53 @@ class IqiyiFetcher(BaseFetcher):
             duration = self.MAX_DURATION
 
         total_parts = max(1, math.ceil(duration / 300))
+        parts = list(range(1, total_parts + 1))
+        workers = max(1, min(self.PART_WORKERS, total_parts))
         all_danmakus = []
-        last_percent = 0
-        for part in range(1, total_parts + 1):
-            if self.check_stop():
-                break
-            part_data = self.fetch_danmaku_segment(tvid, part)
+
+        if workers == 1:
+            # 只有一段时不需要线程池
+            part_data = self.fetch_danmaku_segment(tvid, parts[0])
             if isinstance(part_data, list):
                 all_danmakus.extend(part_data)
-            if not self.full_series:
-                percent = int((part / total_parts) * 100)
-                if percent > last_percent:
-                    try:
-                        self.progress.emit(percent)
-                    except Exception:
-                        pass
-                    last_percent = percent
-            time.sleep(0.05)
+            return all_danmakus
+
+        executor = ThreadPoolExecutor(max_workers=workers,
+                                      thread_name_prefix="iqiyi-barrage")
+        futures = []
+        last_percent = -1
+        try:
+            for part in parts:
+                if self.check_stop():
+                    break
+                futures.append(executor.submit(self.fetch_danmaku_segment, tvid, part))
+            done = 0
+            for future in as_completed(futures):
+                if self.check_stop():
+                    for pending in futures:
+                        pending.cancel()
+                    break
+                try:
+                    part_data = future.result()
+                except Exception:
+                    part_data = []
+                if isinstance(part_data, list):
+                    all_danmakus.extend(part_data)
+                done += 1
+                if not self.full_series:
+                    percent = min(int(done / total_parts * 100), 100)
+                    if percent > last_percent:
+                        try:
+                            self.progress.emit(percent)
+                        except Exception:
+                            pass
+                        last_percent = percent
+        finally:
+            for pending in futures:
+                pending.cancel()
+            executor.shutdown(wait=True, cancel_futures=True)
+
+        all_danmakus.sort(key=lambda item: item.get("time_offset", 0))
         return all_danmakus
 
     def _run_single(self):

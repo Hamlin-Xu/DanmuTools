@@ -46,11 +46,16 @@ class BaseFetcher(QThread):
         self.series_title = "全集弹幕"       # 全集剧名，可在 enumerate_episodes 中覆盖
 
     # ---- 生命周期 ----
-    def stop(self):
-        """停止抓取（线程内的循环通过 self.running 判断）"""
+    def request_stop(self):
+        """请求停止（不阻塞调用线程；线程内的循环通过 self.running 判断）"""
         self.running = False
         self.quit()
-        self.wait(800)
+
+    def stop(self, wait_ms=800):
+        """请求停止并可按需等待；UI 线程应优先使用非阻塞的 request_stop()"""
+        self.request_stop()
+        if wait_ms and self.isRunning():
+            self.wait(int(wait_ms))
 
     def check_stop(self):
         """循环内的停止检查，返回 True 表示应中止"""
@@ -135,25 +140,48 @@ class BaseFetcher(QThread):
                 title = ep.get("title") or f"第{pos}集"
                 index = ep.get("index") or pos
                 self.series_status.emit(f"第 {pos}/{total} 集：{title}")
+                err = None
                 try:
                     danmu = self._fetch_episode(ep)
                 except Exception as e:
+                    if self.check_stop():
+                        # 停止导致的中断不算“分集失败”，也不保存半集数据
+                        break
                     failed += 1
+                    err = str(e)
                     self.series_status.emit(f"第 {pos}/{total} 集失败（{e}），继续下一集")
                     danmu = []
+                if self.check_stop():
+                    # 分集请求在停止时可能只返回了部分分钟/分段数据；丢弃当前
+                    # 未完成的分集，只保留停止前已经完整结束的分集，避免把
+                    # 半集 XML 当成完整分集保存。
+                    self.series_status.emit("已停止，当前未完成的分集不保存")
+                    break
                 total_danmu += len(danmu)
-                results.append({"index": index, "title": title, "danmu": danmu})
+                item = {"index": index, "title": title, "danmu": danmu}
+                if err is not None:
+                    item["error"] = err
+                results.append(item)
                 self.progress.emit(int(pos / total * 100))
 
             completed = self.running
             if completed:
                 if total_danmu == 0:
-                    msg = "未获取到任何弹幕（该视频可能已关闭弹幕或暂无弹幕）"
+                    if failed == total:
+                        msg = f"所选 {total} 集全部获取失败"
+                    elif failed:
+                        msg = f"未获取到弹幕（{failed} 集失败，其余无弹幕）"
+                    else:
+                        msg = "未获取到任何弹幕（该视频可能已关闭弹幕或暂无弹幕）"
                 else:
                     msg = "全集下载完成"
+                if failed and total_danmu > 0:
+                    msg += f"（{failed} 集失败）"
+            else:
+                msg = f"已停止，已保存 {len(results)} 集"
                 if failed:
                     msg += f"（{failed} 集失败）"
-                self.series_status.emit(msg)
+            self.series_status.emit(msg)
             self.series_finished.emit(results, completed)
         except Exception as e:
             self.error.emit(f"全集下载失败: {str(e)}")

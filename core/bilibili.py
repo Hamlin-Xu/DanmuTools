@@ -12,12 +12,20 @@ class BilibiliFetcher(BaseFetcher):
     """
     platform = "bilibili"
 
+    def _http(self):
+        """复用连接；连续下载多集时避免每集重新握手"""
+        session = getattr(self, "_http_session", None)
+        if session is None:
+            session = requests.Session()
+            self._http_session = session
+        return session
+
     def extract_video_id(self):
         """从URL中提取视频ID（BV号或AV号）"""
         # 短链接
         if self.url.startswith("https://b23.tv/"):
             try:
-                resp = requests.head(self.url, allow_redirects=False, timeout=3)
+                resp = self._http().head(self.url, allow_redirects=False, timeout=3)
                 if 300 <= resp.status_code < 400:
                     location = resp.headers.get('Location', '')
                     match = re.search(r'/video/(BV[0-9A-Za-z]{10})', location)
@@ -44,7 +52,7 @@ class BilibiliFetcher(BaseFetcher):
 
         # 番剧页面直接解析 HTML
         if "bangumi/play" in self.url:
-            resp = requests.get(self.url, headers=headers, timeout=8)
+            resp = self._http().get(self.url, headers=headers, timeout=8)
             resp.raise_for_status()
             html = resp.text
 
@@ -69,7 +77,7 @@ class BilibiliFetcher(BaseFetcher):
         else:
             api_url = f'https://api.bilibili.com/x/web-interface/view?bvid={self.id if self.id else ""}'
 
-        resp = requests.get(api_url, headers=headers, timeout=8)
+        resp = self._http().get(api_url, headers=headers, timeout=8)
         resp.raise_for_status()
         data = resp.json()
         if data.get('code') != 0:
@@ -135,7 +143,7 @@ class BilibiliFetcher(BaseFetcher):
             "User-Agent": "Mozilla/5.0",
             "Referer": f"https://www.bilibili.com/video/{bvid}" if bvid else self.url
         }
-        resp = requests.get(f'https://comment.bilibili.com/{cid}.xml', headers=headers, timeout=8)
+        resp = self._http().get(f'https://comment.bilibili.com/{cid}.xml', headers=headers, timeout=8)
         resp.raise_for_status()
         return self._parse_danmu(resp.content)
 
@@ -162,8 +170,8 @@ class BilibiliFetcher(BaseFetcher):
     def _episodes_from_bvid(self, bvid):
         """普通投稿视频：单P即一集，多P展开为各分P"""
         headers = {"User-Agent": "Mozilla/5.0", "Referer": "https://www.bilibili.com/"}
-        resp = requests.get(f"https://api.bilibili.com/x/web-interface/view?bvid={bvid}",
-                            headers=headers, timeout=8)
+        resp = self._http().get(f"https://api.bilibili.com/x/web-interface/view?bvid={bvid}",
+                                headers=headers, timeout=8)
         resp.raise_for_status()
         data = resp.json()
         if data.get("code") != 0:
@@ -207,7 +215,7 @@ class BilibiliFetcher(BaseFetcher):
         param = f"ep_id={ep_id}" if ep_id else f"season_id={season_id}"
         api_url = f"https://api.bilibili.com/pgc/view/web/season?{param}"
         headers = {"User-Agent": "Mozilla/5.0", "Referer": "https://www.bilibili.com/"}
-        resp = requests.get(api_url, headers=headers, timeout=8)
+        resp = self._http().get(api_url, headers=headers, timeout=8)
         resp.raise_for_status()
         data = resp.json()
         if data.get("code") != 0:

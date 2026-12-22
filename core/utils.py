@@ -6,12 +6,13 @@ from datetime import timedelta
 import xml.etree.ElementTree as ET
 from typing import List, Dict
 
-# XML 1.0 不允许的控制字符（保留 \t \n \r）
-_ILLEGAL_XML_CHARS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+# XML 1.0 不允许的字符：除 \t \n \r 外的 C0 控制字符、代理项、U+FFFE/U+FFFF
+_ILLEGAL_XML_CHARS = re.compile(
+    r"[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]")
 
 
 def _clean_text(value):
-    """去掉弹幕文本里 XML 不支持的控制字符，避免写出无法解析的 XML"""
+    """去掉弹幕文本里 XML 1.0 不允许的字符，避免写出无法解析的 XML"""
     text = "" if value is None else str(value)
     return _ILLEGAL_XML_CHARS.sub("", text)
 
